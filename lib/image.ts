@@ -2,11 +2,22 @@ import sharp from 'sharp'
 
 const MAX_DIMENSION = 2000
 
+// Member uploads are photos, and nothing in this app needs an SVG rasterised on
+// the server. Left alone, sharp recognises SVG from the bytes (gzipped too, and
+// XML that merely resembles it) and hands it to librsvg, the library sharp's
+// advisory GHSA-wq5f-xc86-pv6w is about. This switches that one decoder off,
+// which is the workaround the advisory itself gives. It is a libvips setting,
+// so it holds for every sharp call in this server process once this module has
+// loaded, not only for stripImageMetadata. An SVG then fails like any other
+// file sharp has no decoder for.
+sharp.block({ operation: ['VipsForeignLoadSvg'] })
+
 /**
  * The bytes handed in were not an image sharp could decode: a corrupt file, a
- * content-type that lied, or a format this sharp build was not compiled for
- * (HEIC/AVIF). Callers turn this into a 400 the uploader can act on, instead of
- * letting sharp's raw throw bubble up as a 500 on the upload endpoint.
+ * content-type that lied, a format this sharp build was not compiled for
+ * (HEIC/AVIF), or an SVG, which is refused on purpose (see above). Callers turn
+ * this into a 400 the uploader can act on, instead of letting sharp's raw throw
+ * bubble up as a 500 on the upload endpoint.
  */
 export class UnsupportedImageError extends Error {
   constructor(cause?: unknown) {
