@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { gzipSync } from 'node:zlib'
 import sharp from 'sharp'
-import { stripImageMetadata, UnsupportedImageError } from '@/lib/image'
+import { looksLikePhoto, stripImageMetadata, UnsupportedImageError } from '@/lib/image'
 
 describe('stripImageMetadata', () => {
   it('removes EXIF metadata from a JPEG buffer', async () => {
@@ -75,64 +75,99 @@ describe('stripImageMetadata', () => {
 
 /**
  * Member uploads are photos. sharp would also take an SVG and hand it to
- * librsvg, which is where sharp's advisory GHSA-wq5f-xc86-pv6w sits, so
- * lib/image.ts switches that decoder off. These tests fail if the switch is
- * removed: every SVG below comes back as a 40x30 JPEG without it.
+ * librsvg, which is where sharp's advisory GHSA-wq5f-xc86-pv6w sits. lib/image.ts
+ * refuses a file that does not start like a photo before sharp is given it.
+ * These tests fail if that check is removed. (What happens to the libvips
+ * switch when next/image runs is in image-svg-decoder.test.ts.)
  */
 describe('stripImageMetadata refuses SVG', () => {
   const SVG =
     '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="red"/></svg>'
 
   // The decoder finds an SVG by looking at the bytes, not at a file name or a
-  // content-type, and it is generous about what it accepts. A check written in
-  // this app that looked for "<svg" at the start of the file would miss most of
-  // these, the gzipped one above all.
+  // content-type, and it is generous about what it accepts. A check that looked
+  // for "<svg" at the start of the file would miss most of these, the gzipped
+  // one above all. So the check asks the opposite question: does the file
+  // start like a photo?
   const svgInputs: Array<[string, Buffer]> = [
     ['a bare <svg> element', Buffer.from(SVG)],
     ['an XML declaration first', Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>\n${SVG}`)],
     ['a byte order mark first', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(SVG)])],
     ['2 KB of comment first', Buffer.from(`<!-- ${'x'.repeat(2000)} -->${SVG}`)],
     ['gzip compression (.svgz)', gzipSync(Buffer.from(SVG))],
+    ['XML that only resembles SVG (wrong root element)', Buffer.from(SVG.replace(/svg/g, 'SVG'))],
   ]
 
-  it.each(svgInputs)('rejects an SVG with %s', async (_name, svg) => {
-    await expect(stripImageMetadata(svg)).rejects.toBeInstanceOf(UnsupportedImageError)
-  })
+  it.each(svgInputs)('rejects an SVG with %s, before sharp is asked', async (_name, svg) => {
+    expect(looksLikePhoto(svg)).toBe(false)
 
-  it('does not hand XML that only resembles SVG to the SVG decoder', async () => {
-    // Not a valid SVG (wrong root element), but close enough that the decoder
-    // picks it up and librsvg parses it before saying no ("corrupt header:
-    // glib: XML does not have <svg> root"). With the decoder off, sharp finds
-    // no loader for these bytes at all, which is the message checked here.
-    const almostSvg = Buffer.from(SVG.replace(/svg/g, 'SVG'))
-
-    const error = await stripImageMetadata(almostSvg).catch((e) => e)
+    const error = await stripImageMetadata(svg).catch((e) => e)
     expect(error).toBeInstanceOf(UnsupportedImageError)
-    expect(((error as UnsupportedImageError).cause as Error).message).toMatch(
-      /unsupported image format/
-    )
+    // The message is the check's own, not one of sharp's: sharp never saw the file.
+    expect(((error as UnsupportedImageError).cause as Error).message).toMatch(/does not start like/)
   })
 
-  it('switches the SVG decoder off for the whole process, not only inside stripImageMetadata', async () => {
-    // The switch lives in libvips, so a direct sharp call in the same process
-    // refuses SVG too. That is intended. If some later feature needs to
-    // rasterise an SVG on the server, this is the test that explains why it
-    // cannot do so alongside the upload path.
-    await expect(sharp(Buffer.from(SVG)).metadata()).rejects.toThrow(/unsupported image format/)
-  })
+  it.each(['jpeg', 'png', 'webp', 'gif', 'tiff'] as const)(
+    'still accepts a %s photo and returns a JPEG',
+    async (format) => {
+      const photo = await sharp({
+        create: { width: 64, height: 48, channels: 3, background: { r: 40, g: 120, b: 200 } },
+      })
+        [format]()
+        .toBuffer()
 
-  it.each(['png', 'webp'] as const)('still accepts a %s photo and returns a JPEG', async (format) => {
-    const photo = await sharp({
-      create: { width: 64, height: 48, channels: 3, background: { r: 40, g: 120, b: 200 } },
+      expect(looksLikePhoto(photo)).toBe(true)
+      const cleaned = await stripImageMetadata(photo)
+      const metadata = await sharp(cleaned).metadata()
+
+      expect(metadata.format).toBe('jpeg')
+      expect(metadata.width).toBe(64)
+      expect(metadata.height).toBe(48)
+    }
+  )
+})
+
+describe('looksLikePhoto', () => {
+  it('takes a real AVIF file', async () => {
+    // Only the leading bytes are checked here, so this test does not depend
+    // on which decoders are switched on in the process it runs in.
+    const avif = await sharp({
+      create: { width: 16, height: 16, channels: 3, background: '#286' },
     })
-      [format]()
+      .avif()
       .toBuffer()
 
-    const cleaned = await stripImageMetadata(photo)
-    const metadata = await sharp(cleaned).metadata()
+    expect(avif.subarray(4, 8).toString('latin1')).toBe('ftyp')
+    expect(looksLikePhoto(avif)).toBe(true)
+  })
 
-    expect(metadata.format).toBe('jpeg')
-    expect(metadata.width).toBe(64)
-    expect(metadata.height).toBe(48)
+  const text = (s: string) => Buffer.from(s, 'latin1')
+
+  // The two header forms sharp does not write itself, so no test above makes one.
+  it.each<[string, Buffer]>([
+    ['an older GIF (GIF87a)', text('GIF87a\x40\x00\x30\x00')],
+    ['a TIFF with the high byte first', Buffer.from([0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08])],
+  ])('takes the header of %s', (_name, bytes) => {
+    expect(looksLikePhoto(bytes)).toBe(true)
+  })
+
+  it.each<[string, Buffer]>([
+    ['an empty file', Buffer.alloc(0)],
+    ['one byte', Buffer.from([0xff])],
+    ['plain text', text('hello, this is not an image')],
+    ['a PDF', text('%PDF-1.7\n')],
+    ['a BMP', text('BM\x36\x00\x00\x00')],
+    ['a zip', Buffer.from([0x50, 0x4b, 0x03, 0x04])],
+    ['gzip of anything', gzipSync(text('anything'))],
+    ['HTML', text('<!doctype html><html></html>')],
+    // Headers made to look like a photo while the whole start of the file stays
+    // text. libvips takes a file for SVG only when its first bytes are all
+    // text, so these are the shapes that could carry SVG past a looser check.
+    ['RIFF....WEBP with a text size field', text('RIFFAAAAWEBP<svg xmlns="http://www.w3.org/2000/svg"/>')],
+    ['....ftypavif with a text size field', text('    ftypavif<svg xmlns="http://www.w3.org/2000/svg"/>')],
+    ['....ftypheic with a text size field', text('AAAAftypheic<svg xmlns="http://www.w3.org/2000/svg"/>')],
+    ['RIFF with no WEBP', text('RIFF\x10\x00\x00\x00WAVEfmt ')],
+  ])('refuses %s', (_name, bytes) => {
+    expect(looksLikePhoto(bytes)).toBe(false)
   })
 })
