@@ -28,17 +28,21 @@ const ascii = (text: string) => Array.from(text, (char) => char.charCodeAt(0))
 
 /**
  * Does the file start like one of the photo formats this path takes: JPEG, PNG,
- * WebP, GIF, TIFF, or AVIF/HEIC?
+ * WebP, GIF, TIFF (classic or BigTIFF), or AVIF/HEIC?
  *
- * The two size checks are part of the guard. libvips takes a file for SVG only
- * when its first bytes are all text, and "RIFFxxxxWEBP<svg ..." or
- * "xxxxftypavif<svg ..." can be all text. Every real file under the upload
- * limit has a zero byte in its size field, and requiring it rules those out.
- * Without the AVIF one, a made-up AVIF header followed by SVG text reaches the
- * XML parser. The WebP one matters only if the WebP decoder were ever off. A
- * GIF header has no such byte to check: a file starting "GIF89a" stays with the
- * GIF decoder, which is on in sharp's own state and in the one next/image
- * leaves, and blockSvgDecoder() covers any other.
+ * The two size checks are part of the guard. libvips takes a buffer for SVG
+ * when "<svg" appears anywhere in it and every byte before that is valid UTF-8
+ * with no zero byte (vips_foreign_load_svg_is_a() in libvips/foreign/svgload.c;
+ * a gzipped buffer is inflated first). No such buffer can begin with the JPEG,
+ * PNG or TIFF signatures below: 0xff is never UTF-8, 0x89 cannot be a first
+ * byte, and all four TIFF forms carry a zero byte. But "RIFFxxxxWEBP<svg ..."
+ * and "xxxxftypavif<svg ..." can be text all the way. Every real file under
+ * the upload limit has a zero byte in its size field, and requiring it rules
+ * those out. Without the AVIF one, a made-up AVIF header followed by SVG text
+ * reaches the XML parser. The WebP one matters only if the WebP decoder were
+ * ever off. A GIF header has no such byte to check: a file starting "GIF89a"
+ * stays with the GIF decoder, which is on in sharp's own state and in the one
+ * next/image leaves, and blockSvgDecoder() covers any other.
  */
 export function looksLikePhoto(input: Buffer): boolean {
   return (
@@ -51,6 +55,8 @@ export function looksLikePhoto(input: Buffer): boolean {
     hasBytes(input, ascii('GIF89a')) ||
     hasBytes(input, [0x49, 0x49, 0x2a, 0x00]) || // TIFF, low byte first
     hasBytes(input, [0x4d, 0x4d, 0x00, 0x2a]) || // TIFF, high byte first
+    hasBytes(input, [0x49, 0x49, 0x2b, 0x00]) || // BigTIFF, low byte first
+    hasBytes(input, [0x4d, 0x4d, 0x00, 0x2b]) || // BigTIFF, high byte first
     // AVIF and HEIC: box size (4 bytes, high byte first), then "ftyp". The top
     // two size bytes are zero for any header box under 64 KB.
     (input.length > 1 && input[0] === 0 && input[1] === 0 && hasBytes(input, ascii('ftyp'), 4))

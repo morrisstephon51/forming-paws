@@ -125,7 +125,75 @@ describe('stripImageMetadata refuses SVG', () => {
       expect(metadata.height).toBe(48)
     }
   )
+
+  // BigTIFF is TIFF with 8-byte offsets and its own version number (43, not
+  // 42), so its four leading bytes differ from classic TIFF's. sharp decoded it
+  // on this path before the leading-byte check existed, so the check takes it.
+  it.each<[string, () => Buffer | Promise<Buffer>]>([
+    [
+      'written by sharp',
+      () =>
+        sharp({ create: { width: 64, height: 48, channels: 3, background: { r: 40, g: 120, b: 200 } } })
+          .tiff({ bigtiff: true })
+          .toBuffer(),
+    ],
+    ['built by hand, low byte first', () => tinyBigTiff('II', 64, 48)],
+    ['built by hand, high byte first', () => tinyBigTiff('MM', 64, 48)],
+  ])('still accepts a BigTIFF photo (%s) and returns a JPEG', async (_name, make) => {
+    const photo = await make()
+
+    // Control: the file is BigTIFF, not classic TIFF under another name.
+    expect([photo.readUInt16LE(2), photo.readUInt16BE(2)]).toContain(43)
+    expect(looksLikePhoto(photo)).toBe(true)
+    const metadata = await sharp(await stripImageMetadata(photo)).metadata()
+
+    expect(metadata.format).toBe('jpeg')
+    expect(metadata.width).toBe(64)
+    expect(metadata.height).toBe(48)
+  })
 })
+
+/**
+ * The smallest BigTIFF libtiff reads: one uncompressed strip of 8-bit grey
+ * pixels. sharp only writes the low-byte-first form, so the other byte order
+ * has to be made here.
+ */
+function tinyBigTiff(order: 'II' | 'MM', width: number, height: number): Buffer {
+  const le = order === 'II'
+  const u16 = (n: number) => {
+    const b = Buffer.alloc(2)
+    if (le) b.writeUInt16LE(n)
+    else b.writeUInt16BE(n)
+    return b
+  }
+  const u64 = (n: number) => {
+    const b = Buffer.alloc(8)
+    if (le) b.writeBigUInt64LE(BigInt(n))
+    else b.writeBigUInt64BE(BigInt(n))
+    return b
+  }
+  const pixels = Buffer.alloc(width * height, 0x80)
+  const SHORT = 3
+  const LONG8 = 16
+  // A value that fits is stored at the start of the entry's 8-byte value field.
+  const entry = (tag: number, type: number, value: number) => {
+    const field = type === SHORT ? Buffer.concat([u16(value), Buffer.alloc(6)]) : u64(value)
+    return Buffer.concat([u16(tag), u16(type), u64(1), field])
+  }
+  const header = Buffer.concat([Buffer.from(order, 'latin1'), u16(43), u16(8), u16(0), u64(16 + pixels.length)])
+  const entries = [
+    entry(256, SHORT, width), // ImageWidth
+    entry(257, SHORT, height), // ImageLength
+    entry(258, SHORT, 8), // BitsPerSample
+    entry(259, SHORT, 1), // Compression: none
+    entry(262, SHORT, 1), // PhotometricInterpretation: black is zero
+    entry(273, LONG8, 16), // StripOffsets: the pixels follow the header
+    entry(277, SHORT, 1), // SamplesPerPixel
+    entry(278, SHORT, height), // RowsPerStrip
+    entry(279, LONG8, pixels.length), // StripByteCounts
+  ]
+  return Buffer.concat([header, pixels, u64(entries.length), ...entries, u64(0)])
+}
 
 describe('looksLikePhoto', () => {
   it('takes a real AVIF file', async () => {
@@ -147,6 +215,8 @@ describe('looksLikePhoto', () => {
   it.each<[string, Buffer]>([
     ['an older GIF (GIF87a)', text('GIF87a\x40\x00\x30\x00')],
     ['a TIFF with the high byte first', Buffer.from([0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08])],
+    ['a BigTIFF with the low byte first', Buffer.from([0x49, 0x49, 0x2b, 0x00, 0x08, 0x00, 0x00, 0x00])],
+    ['a BigTIFF with the high byte first', Buffer.from([0x4d, 0x4d, 0x00, 0x2b, 0x00, 0x08, 0x00, 0x00])],
   ])('takes the header of %s', (_name, bytes) => {
     expect(looksLikePhoto(bytes)).toBe(true)
   })
@@ -161,11 +231,14 @@ describe('looksLikePhoto', () => {
     ['gzip of anything', gzipSync(text('anything'))],
     ['HTML', text('<!doctype html><html></html>')],
     // Headers made to look like a photo while the whole start of the file stays
-    // text. libvips takes a file for SVG only when its first bytes are all
-    // text, so these are the shapes that could carry SVG past a looser check.
+    // text. libvips takes a buffer for SVG when everything before its "<svg"
+    // is valid UTF-8 with no zero byte, so these are the shapes that could
+    // carry SVG past a looser check.
     ['RIFF....WEBP with a text size field', text('RIFFAAAAWEBP<svg xmlns="http://www.w3.org/2000/svg"/>')],
     ['....ftypavif with a text size field', text('    ftypavif<svg xmlns="http://www.w3.org/2000/svg"/>')],
     ['....ftypheic with a text size field', text('AAAAftypheic<svg xmlns="http://www.w3.org/2000/svg"/>')],
+    ['II* with a space where TIFF has its zero byte', text('II* <svg xmlns="http://www.w3.org/2000/svg"/>')],
+    ['MM + with a space where BigTIFF has its zero byte', text('MM +<svg xmlns="http://www.w3.org/2000/svg"/>')],
     ['RIFF with no WEBP', text('RIFF\x10\x00\x00\x00WAVEfmt ')],
   ])('refuses %s', (_name, bytes) => {
     expect(looksLikePhoto(bytes)).toBe(false)

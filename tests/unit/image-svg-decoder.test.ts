@@ -98,6 +98,10 @@ describe('files that start like a photo and carry SVG', () => {
     ),
     ...['GIF87a', 'GIF89a'].flatMap((v) => ['', '  ', '((', '<svg'].map((rest) => text(v + rest))),
     ...['II*\x00', 'MM\x00*'].flatMap((h) => ['', '\x08\x00\x00\x00', '    '].map((rest) => text(h + rest))),
+    // BigTIFF, then the same four bytes with a space where the zero byte belongs.
+    ...['II+\x00', 'MM\x00+', 'II+ ', 'MM +'].flatMap((h) =>
+      ['', '\x08\x00\x00\x00', '\x00\x08\x00\x00', '    '].map((rest) => text(h + rest))
+    ),
     ...['avif', 'heic', 'mif1'].flatMap((brand) =>
       ['\x00\x00\x00\x1c', '\x00\x00\x01\x00', '    ', 'AAAA', '<svg', '\x00   ', ' \x00  '].map((size) =>
         text(`${size}ftyp${brand}`)
